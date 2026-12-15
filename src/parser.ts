@@ -1,6 +1,7 @@
 import { demos } from './demos';
 import type { AdjustmentKind, Receipt } from './types';
-export type OcrStage = 'preparing' | 'reading' | 'understanding' | 'checking';
+export type OcrStage =
+  'preparing' | 'reading' | 'refining' | 'understanding' | 'checking';
 export interface ParseProgress {
   stage: OcrStage;
   progress?: number;
@@ -18,21 +19,37 @@ export class DemoReceiptParser implements ReceiptParser {
 }
 
 const id = (kind: string, index: number) => `ocr-${kind}-${index + 1}`;
-// The final monetary value may be followed by harmless OCR glyphs, but not words.
-const amountAtEnd =
-  /(?:S?\$\s*)?(-?\s*\d{1,5}[.,]\d{2})(?=\s*[^\p{L}\p{N}]*$)/iu;
+// Keep already-decimal amounts intact when OCR separates the decimal point.
+const amountToken = String.raw`(?:S?\$\s*)?([−-]?\s*(?:\d{1,3}(?:,\d{3}){1,2}|\d{1,5})\s*[.,]\s*\d{2})`;
+const amountAtEnd = new RegExp(
+  String.raw`(?<![\d.,])${amountToken}(?=\s*[^\p{L}\p{N}]*$)`,
+  'iu',
+);
+const amountOnly = new RegExp(
+  String.raw`^${amountToken}\s*[^\p{L}\p{N}]*$`,
+  'iu',
+);
 // An explicit label gives enough context to tolerate a short OCR-garbage
-// suffix without digits. Generic totals still require an amount at the end.
-const amountAfterGrandTotal =
-  /\bgrand\s*total\b\s*[:=\-–—]?\s*(?:S?\$\s*)?(-?\s*\d{1,5}[.,]\d{2})(?:\s+[^\d\s]{1,8})?\s*$/iu;
-const normalizeAmount = (value: string) =>
-  Math.round(Number(value.replace(/\s/g, '').replace(',', '.')) * 100);
+// suffix without digits.
+const amountAfterGrandTotal = new RegExp(
+  String.raw`\bgrand\s*total\b\s*[:=–—]?\s*${amountToken}(?=\s*[^\p{L}\p{N}]*$|\s+[^\d\s]{1,8}\s*$)`,
+  'iu',
+);
+const normalizeAmount = (value: string) => {
+  const compact = value.replace(/\s/g, '').replace('−', '-');
+  const decimal = compact.length - 3;
+  const whole = Number(compact.slice(0, decimal).replace(/,/g, ''));
+  const cents = Number(compact.slice(-2));
+  return whole * 100 + (compact.startsWith('-') ? -cents : cents);
+};
 const metaLine =
   /\b(?:date|time|tel|phone|receipt|invoice|table|queue|transaction|trans\b|card|visa|master|approval|auth|reference|ref\b|gst\s*(?:reg|no)|postal|postcode|member|loyalty|points|reward|tender|cash|change|cashier|pax|dine\s*in|thank\s*you|please\s*come|address|shift)/i;
 const subtotalLabel = /\bsub\s*[-–—]?\s*total\b/i;
 const explicitTotalLabel = /\bgrand\s*total\b/i;
 const genericTotalLabel =
   /\b(?:amount\s*(?:due|payable)|total\s*due|net\s*total)\b|^\s*[^\p{L}\p{N}]*total\b/iu;
+const taxDisclosure =
+  /\b(?:gst|tax)\s*(?:reg(?:istration)?|no\b|includ(?:ed|es)?|incl\b|inclusive)\b|\b(?:incl\.?|inclusive of|includes?)\s+(?:\d+(?:\.\d+)?\s*%\s*)?(?:gst|tax)\b/i;
 const adjustmentRules: Array<[RegExp, AdjustmentKind]> = [
   [/\b(?:(?:service|svc)\s*(?:charge|chg)s?)\b/i, 'SERVICE'],
   [/\b(?:gst|tax)\b/i, 'TAX'],
@@ -82,14 +99,39 @@ export function parseReceiptText(rawText: string): Receipt {
   let foundTotal = false;
   let foundExplicitTotal = false;
   let subtotalIndex = lines.length;
+  let totalIndex = lines.length;
+  const itemHeaderIndex = lines.findIndex((line) => itemHeaderLine.test(line));
 
   // Summary classification happens first and claims a line permanently.
   lines.forEach((line, index) => {
+    if (structural.has(index)) return;
     const explicit = explicitTotalLabel.test(line);
-    const match = line.match(explicit ? amountAfterGrandTotal : amountAtEnd);
-    const amount = match ? normalizeAmount(match[1]) : undefined;
-    if (subtotalLabel.test(line)) {
+    const subtotal = subtotalLabel.test(line);
+    const generic = genericTotalLabel.test(line);
+    const disclosure = taxDisclosure.test(line);
+    const count = /^\W*total\s+(?:items?|qty|quantity|savings)\b/i.test(line);
+    if (count) {
       structural.add(index);
+      return;
+    }
+    const adjustment = disclosure
+      ? undefined
+      : adjustmentRules.find(([pattern]) => pattern.test(line));
+    if (!subtotal && !explicit && !generic && !adjustment) {
+      if (disclosure) structural.add(index);
+      return;
+    }
+    structural.add(index);
+    const match = explicit
+      ? (line.match(amountAfterGrandTotal) ?? line.match(amountAtEnd))
+      : line.match(amountAtEnd);
+    // OCR sometimes sets the right-aligned amount on the line immediately below.
+    const following = match ? undefined : lines[index + 1]?.match(amountOnly);
+    if (following) structural.add(index + 1);
+    const amountText = match?.[1] ?? following?.[1];
+    const amount =
+      amountText === undefined ? undefined : normalizeAmount(amountText);
+    if (subtotal) {
       subtotalIndex = Math.min(subtotalIndex, index);
       if (amount !== undefined) {
         receipt.subtotal = amount;
@@ -98,30 +140,25 @@ export function parseReceiptText(rawText: string): Receipt {
         receipt.parseWarnings!.push(`Could not read an amount for: ${line}`);
       return;
     }
-    const adjustment = adjustmentRules.find(([pattern]) => pattern.test(line));
-    if (adjustment) {
-      structural.add(index);
-      if (amount !== undefined) {
-        const kind = adjustment[1];
-        receipt.adjustments.push({
-          id: id('adjustment', receipt.adjustments.length),
-          label: line.slice(0, match?.index).trim(),
-          kind,
-          amount: kind === 'DISCOUNT' && amount > 0 ? -amount : amount,
-        });
-      } else
-        receipt.parseWarnings!.push(`Could not read an amount for: ${line}`);
-      return;
-    }
-    const generic = genericTotalLabel.test(line) && !subtotalLabel.test(line);
-    if (explicit || generic) {
-      structural.add(index);
+    if ((explicit || generic) && !adjustment) {
       if (amount !== undefined && (explicit || !foundExplicitTotal)) {
         receipt.grandTotal = amount;
         foundTotal = true;
+        totalIndex = index;
         if (explicit) foundExplicitTotal = true;
       }
+      return;
     }
+    if (adjustment && amount !== undefined) {
+      const kind = adjustment[1];
+      receipt.adjustments.push({
+        id: id('adjustment', receipt.adjustments.length),
+        label: line.slice(0, match?.index).trim(),
+        kind,
+        amount: kind === 'DISCOUNT' && amount > 0 ? -amount : amount,
+      });
+    } else if (adjustment)
+      receipt.parseWarnings!.push(`Could not read an amount for: ${line}`);
   });
   receipt.restaurantName = cleanMerchantName(
     lines.find(
@@ -134,8 +171,15 @@ export function parseReceiptText(rawText: string): Receipt {
     ) ?? '',
   );
 
+  const itemEnd = Math.min(subtotalIndex, totalIndex);
   lines.forEach((line, index) => {
-    if (structural.has(index) || metaLine.test(line)) return;
+    if (
+      index <= itemHeaderIndex ||
+      index >= itemEnd ||
+      structural.has(index) ||
+      metaLine.test(line)
+    )
+      return;
     const match = line.match(amountAtEnd);
     if (!match) return;
     let description = line
@@ -178,14 +222,13 @@ export function parseReceiptText(rawText: string): Receipt {
   // OCR-corrupted, without guessing what that amount should have been.
   lines.forEach((line, index) => {
     if (
-      index >= subtotalIndex ||
+      index >= itemEnd ||
       structural.has(index) ||
       itemLines.has(index) ||
       metaLine.test(line) ||
       modifierLine.test(line) ||
-      !lines
-        .slice(0, index)
-        .some((candidate) => itemHeaderLine.test(candidate)) ||
+      itemHeaderIndex < 0 ||
+      index <= itemHeaderIndex ||
       !malformedAmountAtEnd.test(line)
     )
       return;
@@ -212,13 +255,14 @@ export function parseReceiptText(rawText: string): Receipt {
   // dropping the row or reconciling it arithmetically from the subtotal.
   lines.forEach((line, index) => {
     if (
-      index >= subtotalIndex ||
+      index >= itemEnd ||
       structural.has(index) ||
       itemLines.has(index) ||
       metaLine.test(line) ||
       modifierLine.test(line) ||
       amountAtEnd.test(line) ||
-      !lines.slice(0, index).some((candidate) => itemHeaderLine.test(candidate))
+      itemHeaderIndex < 0 ||
+      index <= itemHeaderIndex
     )
       return;
     const match = line.match(/^\d{1,2}(?:\s*[xX])?\s+(.*[A-Za-z]{2}.*)$/);
@@ -241,7 +285,8 @@ export function parseReceiptText(rawText: string): Receipt {
   // not a zero-priced claimable item. Associate only with a preceding item.
   receipt.modifiers = [];
   lines.forEach((line, index) => {
-    if (!modifierLine.test(line) || amountAtEnd.test(line)) return;
+    if (index >= itemEnd || !modifierLine.test(line) || amountAtEnd.test(line))
+      return;
     const parentIndex = [...itemLines]
       .filter((candidate) => candidate < index)
       .at(-1);
@@ -254,7 +299,7 @@ export function parseReceiptText(rawText: string): Receipt {
   });
   receipt.possibleMissedLines = lines.filter(
     (line, index) =>
-      index < subtotalIndex &&
+      index < itemEnd &&
       !structural.has(index) &&
       !itemLines.has(index) &&
       !modifierLines.has(index) &&
@@ -265,7 +310,8 @@ export function parseReceiptText(rawText: string): Receipt {
       /[A-Za-z]{2}/.test(line) &&
       // Merchant/address prose is unlikely to be a missed item unless it is in
       // the item area, which normally begins after a QTY/ITEM header.
-      lines.slice(0, index).some((candidate) => itemHeaderLine.test(candidate)),
+      itemHeaderIndex >= 0 &&
+      index > itemHeaderIndex,
   );
   const itemSum = receipt.items.reduce(
     (sum, item) => sum + (item.lineTotal ?? 0),

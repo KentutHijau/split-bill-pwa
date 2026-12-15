@@ -1,4 +1,4 @@
-import { Component, useEffect, useState } from 'react';
+import { Component, useEffect, useRef, useState } from 'react';
 import { calculateBill, reconcile, reconcileItems } from './calculations';
 import { demos } from './demos';
 import { formatMoney, parseMoney } from './money';
@@ -21,19 +21,34 @@ const blank = (): Receipt => ({
   subtotal: 0,
   grandTotal: 0,
 });
-const moneyInput = (c: number, onChange: (n: number) => void) => (
-  <input
-    className="money"
-    inputMode="decimal"
-    value={(c / 100).toFixed(2)}
-    onChange={(e) => {
-      try {
-        onChange(parseMoney(e.target.value));
-      } catch {
-        /* permit editing */
-      }
-    }}
-  />
+function MoneyInput({
+  cents,
+  onChange,
+}: {
+  cents: number;
+  onChange: (n: number) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <input
+      className="money"
+      inputMode="decimal"
+      value={draft ?? (cents / 100).toFixed(2)}
+      onBlur={() => setDraft(null)}
+      onChange={(event) => {
+        const value = event.target.value;
+        setDraft(value);
+        try {
+          onChange(parseMoney(value));
+        } catch {
+          // Keep incomplete input editable until the field loses focus.
+        }
+      }}
+    />
+  );
+}
+const moneyInput = (cents: number, onChange: (n: number) => void) => (
+  <MoneyInput cents={cents} onChange={onChange} />
 );
 const diagnosticsText = (d: OcrDiagnostics) =>
   [
@@ -78,6 +93,7 @@ export default function App() {
     [override, setOverride] = useState(false),
     [ocrProgress, setOcrProgress] = useState<ParseProgress>(),
     [ocrError, setOcrError] = useState('');
+  const scanRequest = useRef(0);
   useEffect(() => {
     repo.list().then(setSaved);
   }, []);
@@ -88,44 +104,61 @@ export default function App() {
       fn(next);
       return next;
     });
+  const resetScan = () => {
+    scanRequest.current += 1;
+    setOcrProgress(undefined);
+    setOcrError('');
+  };
   const selectImage = (file?: File) => {
     if (!file) return;
+    resetScan();
     mutateReceipt((r) => {
       r.image = file;
       r.rawOcrText = undefined;
       r.parseWarnings = undefined;
       r.ocrDiagnostics = undefined;
       r.ocrInputImage = undefined;
+      r.scanMethod = undefined;
     });
-    setOcrError('');
     setOverride(false);
   };
   const readReceipt = async () => {
-    if (!receipt.image || ocrProgress) return;
+    const image = receipt.image;
+    if (!image || ocrProgress) return;
+    const request = ++scanRequest.current;
     setOcrError('');
+    setOcrProgress({ stage: 'preparing', progress: 0 });
     try {
       const { LocalOcrReceiptParser } = await import('./ocr');
+      if (request !== scanRequest.current) return;
       const parsed = await new LocalOcrReceiptParser().parse(
-        receipt.image,
-        setOcrProgress,
+        image,
+        (progress) => {
+          if (request === scanRequest.current) setOcrProgress(progress);
+        },
       );
-      parsed.image = receipt.image;
+      if (request !== scanRequest.current) return;
+      parsed.image = image;
       parsed.scanMethod = 'OFFLINE';
       setReceipt(parsed);
       setOverride(false);
     } catch (error) {
+      if (request !== scanRequest.current) return;
       setOcrError(
         error instanceof Error
           ? error.message
-          : 'Receipt reading failed. Please try again.',
+          : 'Receipt reading failed. Check the connection and try again.',
       );
     } finally {
-      setOcrProgress(undefined);
+      if (request === scanRequest.current) setOcrProgress(undefined);
     }
   };
   const startPeople = () => {
-    const check = reconcile(receipt);
-    if (!check.reconciled && !override) return;
+    if (
+      (!reconcile(receipt).reconciled || !reconcileItems(receipt).reconciled) &&
+      !override
+    )
+      return;
     setBill({
       id: uid(),
       createdAt: new Date().toISOString(),
@@ -192,6 +225,7 @@ export default function App() {
             <button
               className="primary big"
               onClick={() => {
+                resetScan();
                 setReceipt(blank());
                 setScreen('receipt');
               }}
@@ -207,6 +241,7 @@ export default function App() {
                   className="saved"
                   key={b.id}
                   onClick={() => {
+                    resetScan();
                     setBill(b);
                     setReceipt(b.receipt);
                     setScreen('dashboard');
@@ -235,6 +270,7 @@ export default function App() {
   if (screen === 'receipt') {
     const check = reconcile(receipt);
     const itemCheck = reconcileItems(receipt);
+    const needsConfirmation = !check.reconciled || !itemCheck.reconciled;
     const currentWarnings = receipt.parseWarnings?.filter(
       (warning) =>
         !itemCheck.reconciled || !warning.startsWith('Detected items total '),
@@ -283,15 +319,17 @@ export default function App() {
                   </label>
                   <button
                     className="ghost"
-                    onClick={() =>
+                    onClick={() => {
+                      resetScan();
                       mutateReceipt((r) => {
                         delete r.image;
                         delete r.rawOcrText;
                         delete r.parseWarnings;
                         delete r.ocrDiagnostics;
                         delete r.ocrInputImage;
-                      })
-                    }
+                        delete r.scanMethod;
+                      });
+                    }}
                   >
                     Remove
                   </button>
@@ -359,6 +397,7 @@ export default function App() {
                         {
                           preparing: 'Preparing image',
                           reading: 'Reading receipt',
+                          refining: 'Checking hard-to-read lines',
                           understanding: 'Understanding items',
                           checking: 'Checking totals',
                         } as const
@@ -416,13 +455,18 @@ export default function App() {
             {demos.map((d, i) => (
               <button
                 key={d.restaurantName}
-                onClick={() => setReceipt(structuredClone(d))}
+                onClick={() => {
+                  resetScan();
+                  setReceipt(structuredClone(d));
+                }}
               >
                 {String.fromCharCode(65 + i)}
               </button>
             ))}
           </div>
-          {(receipt.items.length > 0 || receipt.restaurantName) && (
+          {(receipt.items.length > 0 ||
+            receipt.restaurantName ||
+            receipt.scanMethod) && (
             <section className="card review">
               <div className="section-title">
                 <div>
@@ -721,19 +765,21 @@ export default function App() {
                   )}
                 </div>
               </div>
-              {!check.reconciled && (
+              {needsConfirmation && (
                 <label className="check">
                   <input
                     type="checkbox"
                     checked={override}
                     onChange={(e) => setOverride(e.target.checked)}
                   />{' '}
-                  I checked this unusual receipt and want to continue
+                  I checked the items and totals and want to continue
                 </label>
               )}
               <button
                 className="primary full"
-                disabled={!check.reconciled && !override}
+                disabled={
+                  Boolean(ocrProgress) || (needsConfirmation && !override)
+                }
                 onClick={startPeople}
               >
                 Add people <span>→</span>

@@ -15,6 +15,23 @@ const escapedBase = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export default defineConfig({
   base,
+  build: {
+    rollupOptions: {
+      output: {
+        assetFileNames: (asset) => {
+          const name = asset.names[0];
+          if (name === 'eng.traineddata.gz')
+            return 'assets/receipt-ocr/[hash]/eng.traineddata.gz';
+          if (
+            name === 'worker.min.js' ||
+            /^tesseract-core-.*\.wasm\.js$/.test(name)
+          )
+            return 'assets/receipt-ocr/[name]-[hash][extname]';
+          return 'assets/[name]-[hash][extname]';
+        },
+      },
+    },
+  },
   plugins: [
     react(),
     VitePWA({
@@ -42,7 +59,17 @@ export default defineConfig({
       },
       workbox: {
         navigateFallbackDenylist: [new RegExp(`^${escapedBase}share/`)],
-        runtimeCaching: [],
+        globIgnores: ['**/receipt-ocr/**'],
+        runtimeCaching: [
+          {
+            urlPattern: /\/assets\/receipt-ocr\//,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'makan-receipt-ocr-v1',
+              expiration: { maxEntries: 8 },
+            },
+          },
+        ],
       },
     }),
   ],
