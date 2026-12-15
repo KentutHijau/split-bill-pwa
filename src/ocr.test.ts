@@ -9,6 +9,7 @@ import {
   readExifOrientation,
   sha256Hex,
   reconstructReceiptRows,
+  estimateReceiptSlope,
 } from './ocr';
 import { PSM } from 'tesseract.js';
 import type { Block, Word } from 'tesseract.js';
@@ -125,6 +126,33 @@ describe('deterministic OCR preprocessing calculations', () => {
     ] as Block[];
     expect(reconstructReceiptRows(blocks)).toBe(
       '1 Cheese 2.00\n1 Chicken 2.70',
+    );
+  });
+  it('straightens word positions before matching prices on a slanted receipt', () => {
+    const word = (text: string, x0: number, y0: number): Word =>
+      ({ text, bbox: { x0, x1: x0 + 30, y0, y1: y0 + 14 } }) as Word;
+    const lines = ['Fish', 'Noodle', 'Chicken'].map((name, index) => {
+      const y = 100 + index * 25;
+      return {
+        words: [
+          word('1', 20, y),
+          word(name, 110, y - 5),
+          word('Soup', 220, y - 10),
+        ],
+        baseline: { x0: 20, x1: 220, y0: y + 14, y1: y + 4 },
+        confidence: 92,
+      };
+    });
+    const prices = ['5.00', '6.00', '7.00'].map((price, index) => ({
+      words: [word(price, 500, 76 + index * 25)],
+    }));
+    const blocks = [
+      { paragraphs: [{ lines }] },
+      { paragraphs: [{ lines: prices }] },
+    ] as Block[];
+    expect(estimateReceiptSlope(blocks)).toBe(-0.05);
+    expect(reconstructReceiptRows(blocks)).toBe(
+      '1 Fish Soup 5.00\n1 Noodle Soup 6.00\n1 Chicken Soup 7.00',
     );
   });
 });

@@ -172,6 +172,40 @@ describe('Singapore OCR receipt parser', () => {
       parse('Rice 10.00\nService Charge 10%\nTotal 10.00').adjustments,
     ).toHaveLength(0);
   });
+  it('recovers separated summary amounts and a decimal split by OCR', () => {
+    const r = parse(
+      '1 Chicken Rice 6 .50\nSub Total\n6.50\nService Charge\n0.65\nGST 0. 64\nGrand Total\n7.79',
+    );
+    expect(r.items.map((item) => item.lineTotal)).toEqual([650]);
+    expect(r.adjustments.map((adjustment) => adjustment.amount)).toEqual([
+      65, 64,
+    ]);
+    expect(r).toMatchObject({
+      subtotal: 650,
+      grandTotal: 779,
+      parseWarnings: [],
+    });
+  });
+  it('keeps GST disclosures and payment-terminal rows out of the item and adjustment lists', () => {
+    const r = parse(
+      'GST Reg No: M12345678\nRice 10.00\nSubtotal 10.00\nTotal incl. GST 10.00\nGST Included 0.83\nPayNow 10.00',
+    );
+    expect(r.items.map((item) => item.name)).toEqual(['Rice']);
+    expect(r.adjustments).toEqual([]);
+    expect(r).toMatchObject({
+      subtotal: 1000,
+      grandTotal: 1000,
+      parseWarnings: [],
+    });
+  });
+  it('reads thousands separators and preserves a negative rounding adjustment', () => {
+    const r = parse(
+      'Catering S$ 1,234.50\nSubtotal 1,234.50\nRounding −0.05\nTotal 1,234.45',
+    );
+    expect(r.items.map((item) => item.lineTotal)).toEqual([123450]);
+    expect(r.adjustments.map((adjustment) => adjustment.amount)).toEqual([-5]);
+    expect(r.grandTotal).toBe(123445);
+  });
   it('reads quantity items with decoration, meaningful parentheses, and modest leading garbage', () => {
     const r = parse(
       '1 *¥Fried Chicken (3pcs) 2.70\n7 1 Beef Yakiniku 5.00 |\nSubtotal 7.70\nTotal 7.70',
